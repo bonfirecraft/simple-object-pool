@@ -8,4 +8,4 @@ permissions: {}
 
 jobs:
   cla:
-    uses: BonfireTrunk/.github/.github/workflows/cla-check.yml@prime
+    uses: bonfirecraft/.github/.github/workflows/cla-check.yml@v2.0.0

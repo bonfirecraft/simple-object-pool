@@ -36,7 +36,7 @@
         Perfect for managing expensive resources like database connections, network sockets, or any reusable objects.
         (can be used for jedis, redisson, etc.)
     </description>
-    <url>https://github.com/BonfireTrunk/simple-object-pool</url>
+    <url>https://github.com/bonfirecraft/simple-object-pool</url>
 
     <licenses>
         <license>
@@ -51,14 +51,14 @@
             <name>Bonfire Team</name>
             <email>oss@bonfire.today</email>
             <organization>Bonfire</organization>
-            <organizationUrl>https://github.com/BonfireTrunk</organizationUrl>
+            <organizationUrl>https://github.com/bonfirecraft</organizationUrl>
         </developer>
     </developers>
 
     <scm>
-        <connection>scm:git:git://github.com/BonfireTrunk/simple-object-pool.git</connection>
-        <developerConnection>scm:git:ssh://github.com/BonfireTrunk/simple-object-pool.git</developerConnection>
-        <url>https://github.com/BonfireTrunk/simple-object-pool</url>
+        <connection>scm:git:git://github.com/bonfirecraft/simple-object-pool.git</connection>
+        <developerConnection>scm:git:ssh://github.com/bonfirecraft/simple-object-pool.git</developerConnection>
+        <url>https://github.com/bonfirecraft/simple-object-pool</url>
         <tag>HEAD</tag>
     </scm>
 
