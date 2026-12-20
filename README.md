@@ -261,7 +261,7 @@ Maven install is needed. The library itself depends only on SLF4J.
 
 ## Contributing
 
-Follow the [contributing guide](https://github.com/BonfireTrunk/.github/blob/prime/CONTRIBUTING.md).
+Follow the [contributing guide](https://github.com/bonfirecraft/.github/blob/prime/CONTRIBUTING.md).
 What is specific to this repository:
 
 - **Build.** Needs Java 21 or newer. The Maven Wrapper downloads the pinned Maven version, so no
