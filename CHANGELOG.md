@@ -1,5 +1,28 @@
 # Changelog
 
+## [Unreleased]
+
+### Changed
+
+- Idle validation in `evict()` no longer calls `passivateObject` when `isObjectValid` returns
+  `false`; the invalid object goes straight to `destroyObject`, matching failed validation on
+  return.
+- `EvictionPolicy.OLDEST_FIRST` orders idle objects by their monotonic creation id
+  (`PooledObject.id()`) rather than wall-clock `creationTime()`, so concurrent creations in the
+  same millisecond or a wall-clock step cannot reorder oldest-first eviction.
+
+### Fixes
+
+- A borrower with a prior failed creation attempt whose bounded wait elapses after waking on
+  freed capacity passes the wake-up signal on before rethrowing its creation failure, so another
+  parked borrower is not left waiting.
+- An object evicted by `shouldEvict` or idle timeout no longer consumes one of the
+  `numValidationsPerEvictionRun` slots of that eviction pass when `testWhileIdle` is enabled.
+- `close()` and `forceClose()` mark the pool closed in one `AtomicBoolean` step so `isClosed()`
+  and concurrent borrowers observe closure without a gap after close begins.
+- A bounded borrow that fails immediately without parking (such as `borrowObject(Duration.ZERO)`
+  when the pool is exhausted) no longer signals the wait condition on exit.
+
 ## [3.0.0] - 2026-10-29
 
 This release rewrites the pool core. The 2.x design kept one lock across borrow, return and

@@ -390,23 +390,36 @@ class SimpleObjectPoolRaceAndGuardTest {
       try {
         // Adaptively steer returnObject() onto B1's exact deadline boundary so we deterministically
         // observe the expired failed-retry wake-up handoff (b1CreateCalls == 1 && b1Outcome == boom).
+        long    waitMillis     = 150;
         long    offsetMicros   = 0;
         long    stepMicros     = 500;
         int     lastDirection  = 0;
         boolean hitFixedBranch = false;
         for (int attempt = 0; attempt < 60 && !hitFixedBranch; attempt++) {
           b1CreateCalls.set(0);
-          var b1Entered  = new CountDownLatch(1);
-          var b1Release  = new CountDownLatch(1);
-          var b1Deadline = new AtomicLong();
-          var b1Outcome  = new AtomicReference<Throwable>();
-          var held2      = new AtomicReference<TestPoolObject>();
-          var b2Got      = new AtomicReference<TestPoolObject>();
-          var b2Failure  = new AtomicReference<Throwable>();
+          var startHolder2 = new CountDownLatch(1);
+          var b1Entered    = new CountDownLatch(1);
+          var b1Release    = new CountDownLatch(1);
+          var b1Deadline   = new AtomicLong();
+          var b1Outcome    = new AtomicReference<Throwable>();
+          var held2        = new AtomicReference<TestPoolObject>();
+          var b2Got        = new AtomicReference<TestPoolObject>();
+          var b2Failure    = new AtomicReference<Throwable>();
           b1CreateEntered.set(b1Entered);
           b1CreateGate.set(b1Release);
 
-          Duration wait = Duration.ofMillis(60);
+          // Pre-start holder2 so virtual-thread startup does not eat into B1's wait budget.
+          Thread holder2 = Thread.ofVirtual().name("holder-2").start(() -> {
+            try {
+              if (!startHolder2.await(5, TimeUnit.SECONDS)) return;
+            } catch (InterruptedException e) {
+              Thread.currentThread().interrupt();
+              return;
+            }
+            held2.set(pool.borrowObject(FOREVER));
+          });
+
+          Duration wait = Duration.ofMillis(waitMillis);
           Thread b1 = Thread.ofVirtual().name("waiter-B1").start(() -> {
             b1Deadline.set(System.nanoTime() + wait.toNanos());
             try {
@@ -415,22 +428,30 @@ class SimpleObjectPoolRaceAndGuardTest {
               b1Outcome.set(t);
             }
           });
-          Thread holder2 = null;
           try {
             assertThat(b1Entered.await(5, TimeUnit.SECONDS)).isTrue();
 
             // Park holder2 while B1 holds slot 2, so B1's releaseSlot() hands the slot to holder2
             // while B1 sleeps through retryCreationDelay and then parks with lastCreateFailure set.
-            holder2 = Thread.ofVirtual().name("holder-2").start(() -> held2.set(pool.borrowObject(FOREVER)));
+            startHolder2.countDown();
             awaitUntil("holder2 parked", AWAIT, () -> pool.waitingCount() == 1);
           } finally {
+            startHolder2.countDown();
             b1Release.countDown();
           }
 
-          awaitUntil("holder2 borrowed and B1 parked", AWAIT,
-                     () -> held2.get() != null && pool.waitingCount() == 1);
+          awaitUntil("holder2 borrowed and B1 parked or expired", AWAIT,
+                     () -> held2.get() != null && (pool.waitingCount() == 1 || b1Outcome.get() != null));
           holder2.join(5000);
           assertThat(holder2.isAlive()).as("holder2 finished").isFalse();
+          if (b1Outcome.get() != null) {
+            b1.join(5000);
+            pool.returnObject(held2.get(), true);
+            waitMillis    = Math.min(1000, waitMillis * 2);
+            offsetMicros  = 0;
+            lastDirection = 0;
+            continue;
+          }
 
           Thread b2 = Thread.ofVirtual().name("waiter-B2").start(() -> {
             try {
@@ -439,8 +460,20 @@ class SimpleObjectPoolRaceAndGuardTest {
               b2Failure.set(t);
             }
           });
-          awaitUntil("B2 parked behind B1", AWAIT, () -> pool.waitingCount() == 2);
-          assertThat(b1Outcome.get()).as("B1 still parked when B2 queues behind it").isNull();
+          awaitUntil("B2 parked behind B1 or B1 expired", AWAIT,
+                     () -> pool.waitingCount() == 2 || b1Outcome.get() != null);
+          if (b1Outcome.get() != null) {
+            pool.returnObject(held2.get(), true);
+            b1.join(5000);
+            b2.join(5000);
+            if (b2Got.get() != null) {
+              pool.returnObject(b2Got.get(), true);
+            }
+            waitMillis    = Math.min(1000, waitMillis * 2);
+            offsetMicros  = 0;
+            lastDirection = 0;
+            continue;
+          }
 
           long target = b1Deadline.get() + TimeUnit.MICROSECONDS.toNanos(offsetMicros);
           long remaining;
