@@ -6,8 +6,14 @@ import today.bonfire.oss.sop.exceptions.PoolTimeoutException;
 
 import java.lang.ref.WeakReference;
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -282,5 +288,170 @@ class SimpleObjectPoolHardeningTest {
                                                             .build(), new GatedFactory());
     pool.prepare();
     return new WeakReference<>(pool);
+  }
+
+  @Test
+  void shouldEvictDoesNotConsumeValidationBudget() throws Exception {
+    assertCheapEvictionDoesNotConsumeValidationBudget(true);
+  }
+
+  @Test
+  void idleTimeoutEvictionDoesNotConsumeValidationBudget() throws Exception {
+    assertCheapEvictionDoesNotConsumeValidationBudget(false);
+  }
+
+  private static void assertCheapEvictionDoesNotConsumeValidationBudget(boolean useShouldEvict) throws Exception {
+    var createdObjects    = new CopyOnWriteArrayList<TestPoolObject>();
+    var validated         = new CopyOnWriteArrayList<TestPoolObject>();
+    var captured          = new AtomicBoolean();
+    var reachedFourth     = new CountDownLatch(1);
+    var obj1Destroyed     = new AtomicBoolean();
+    var obj2Destroyed     = new AtomicBoolean();
+    var obj3Destroyed     = new AtomicBoolean();
+    var validatedSnapshot = new AtomicReference<List<TestPoolObject>>();
+
+    var factory = new GatedFactory() {
+      @Override
+      public TestPoolObject createObject() {
+        TestPoolObject obj = super.createObject();
+        createdObjects.add(obj);
+        return obj;
+      }
+
+      @Override
+      public boolean shouldEvict(TestPoolObject obj, PooledObject<TestPoolObject> info) {
+        if (useShouldEvict && !createdObjects.isEmpty() && obj == createdObjects.get(0)) {
+          return true;
+        }
+        if (createdObjects.size() >= 4 && obj == createdObjects.get(3) && captured.compareAndSet(false, true)) {
+          obj1Destroyed.set(createdObjects.get(0).isDestroyed());
+          obj2Destroyed.set(createdObjects.get(1).isDestroyed());
+          obj3Destroyed.set(createdObjects.get(2).isDestroyed());
+          validatedSnapshot.set(List.copyOf(validated));
+          reachedFourth.countDown();
+        }
+        return false;
+      }
+
+      @Override
+      public boolean isObjectValid(TestPoolObject obj) {
+        validated.add(obj);
+        if (createdObjects.size() >= 3 && (obj == createdObjects.get(1) || obj == createdObjects.get(2))) {
+          return false;
+        }
+        return super.isObjectValid(obj);
+      }
+    };
+
+    try (var pool = new SimpleObjectPool<>(SimpleObjectPoolConfig.builder()
+                                                                 .maxPoolSize(4)
+                                                                 .minPoolSize(useShouldEvict ? 0 : 3)
+                                                                 .evictionPolicy(SimpleObjectPoolConfig.EvictionPolicy.OLDEST_FIRST)
+                                                                 .numValidationsPerEvictionRun(1)
+                                                                 .testWhileIdle(true)
+                                                                 .objEvictionTimeout(useShouldEvict ? Duration.ofHours(1) : Duration.ZERO)
+                                                                 .durationBetweenEvictionsRuns(Duration.ofMillis(300))
+                                                                 .build(), factory)) {
+      assertThat(pool.addObjects(4)).isEqualTo(4);
+      assertThat(reachedFourth.await(5, TimeUnit.SECONDS)).as("first scheduled eviction run examined the fourth object").isTrue();
+
+      assertThat(obj1Destroyed.get()).as("first object was cheaply evicted").isTrue();
+      assertThat(obj2Destroyed.get()).as("second object still received the single validation budget and was evicted").isTrue();
+      assertThat(obj3Destroyed.get()).as("third object was not validated once the budget was spent").isFalse();
+      assertThat(validatedSnapshot.get()).containsExactly(createdObjects.get(1));
+    }
+  }
+
+  @Test
+  void evictSkipsPassivationWhenIdleValidationFails() {
+    var createdObjects = new ArrayList<TestPoolObject>();
+    var calls          = new ArrayList<String>();
+    var factory = new GatedFactory() {
+      @Override
+      public TestPoolObject createObject() {
+        TestPoolObject obj = super.createObject();
+        createdObjects.add(obj);
+        return obj;
+      }
+
+      @Override
+      public void activateObject(TestPoolObject obj) {
+        calls.add("activate " + obj.seq());
+      }
+
+      @Override
+      public boolean isObjectValid(TestPoolObject obj) {
+        calls.add("validate " + obj.seq());
+        return obj == createdObjects.get(0);
+      }
+
+      @Override
+      public void passivateObject(TestPoolObject obj) {
+        calls.add("passivate " + obj.seq());
+      }
+
+      @Override
+      public void destroyObject(TestPoolObject obj) {
+        calls.add("destroy " + obj.seq());
+        super.destroyObject(obj);
+      }
+    };
+
+    try (var pool = new SimpleObjectPool<>(SimpleObjectPoolConfig.builder()
+                                                                 .maxPoolSize(2)
+                                                                 .minPoolSize(0)
+                                                                 .evictionPolicy(SimpleObjectPoolConfig.EvictionPolicy.NONE)
+                                                                 .testWhileIdle(true)
+                                                                 .objEvictionTimeout(Duration.ofHours(1))
+                                                                 .build(), factory)) {
+      assertThat(pool.addObjects(2)).isEqualTo(2);
+      TestPoolObject valid   = createdObjects.get(0);
+      TestPoolObject invalid = createdObjects.get(1);
+
+      pool.evict();
+
+      assertThat(invalid.isDestroyed()).isTrue();
+      assertThat(valid.isDestroyed()).isFalse();
+      assertThat(pool.idleObjectCount()).isEqualTo(1);
+      assertThat(calls).doesNotContain("passivate " + invalid.seq());
+      assertThat(calls).containsSubsequence("activate " + invalid.seq(), "validate " + invalid.seq(), "destroy " + invalid.seq());
+      assertThat(calls).containsSubsequence("activate " + valid.seq(), "validate " + valid.seq(), "passivate " + valid.seq());
+    }
+  }
+
+  @Test
+  void oldestFirstEvictionOrdersByCreationIdWithinSameMillisecond() {
+    var createdOrder   = new ArrayList<TestPoolObject>();
+    var validatedOrder = new ArrayList<TestPoolObject>();
+    var factory = new GatedFactory() {
+      @Override
+      public TestPoolObject createObject() {
+        TestPoolObject obj = super.createObject();
+        createdOrder.add(obj);
+        return obj;
+      }
+
+      @Override
+      public boolean isObjectValid(TestPoolObject obj) {
+        validatedOrder.add(obj);
+        return true;
+      }
+    };
+
+    // LIFO stores newly added objects in reverse creation order; sorting by monotonic id still
+    // visits the oldest objects first even when all of them share the same millisecond timestamp.
+    try (var pool = new SimpleObjectPool<>(SimpleObjectPoolConfig.builder()
+                                                                 .maxPoolSize(16)
+                                                                 .minPoolSize(0)
+                                                                 .lifo(true)
+                                                                 .evictionPolicy(SimpleObjectPoolConfig.EvictionPolicy.OLDEST_FIRST)
+                                                                 .testWhileIdle(true)
+                                                                 .objEvictionTimeout(Duration.ofHours(1))
+                                                                 .durationBetweenEvictionsRuns(Duration.ofHours(1))
+                                                                 .build(), factory)) {
+      assertThat(pool.addObjects(16)).isEqualTo(16);
+      pool.evict();
+      assertThat(validatedOrder).containsExactlyElementsOf(createdOrder);
+    }
   }
 }

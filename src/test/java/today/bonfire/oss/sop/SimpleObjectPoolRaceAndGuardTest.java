@@ -25,9 +25,12 @@ import java.util.List;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.LockSupport;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
@@ -343,6 +346,147 @@ class SimpleObjectPoolRaceAndGuardTest {
       assertThat(pool.borrowedObjectsCount()).isEqualTo(1);
       pool.returnObject(bGot.get());
       b.join();
+    }
+  }
+
+  /**
+   * A borrower that already failed one creation parks alongside an infinite waiter. When a holder
+   * destroys its object right as the first borrower's deadline expires, the first borrower leaves
+   * with its creation failure instead of reserving the freed slot, and must pass the wake-up on so
+   * the second waiter is not stranded.
+   */
+  @Test
+  void expiredFailedRetryWaiterDoesNotStrandNextWaiter() throws Exception {
+    var boom            = new IllegalStateException("creation failed");
+    var b1CreateEntered = new AtomicReference<CountDownLatch>();
+    var b1CreateGate    = new AtomicReference<CountDownLatch>();
+    var b1CreateCalls   = new AtomicInteger();
+    var factory = new ControlFactory() {
+      @Override
+      public TestPoolObject createObject() {
+        if ("waiter-B1".equals(Thread.currentThread().getName())) {
+          b1CreateCalls.incrementAndGet();
+          CountDownLatch entered = b1CreateEntered.get();
+          if (entered != null) entered.countDown();
+          CountDownLatch gate = b1CreateGate.get();
+          if (gate != null) {
+            try {
+              gate.await(5, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+              Thread.currentThread().interrupt();
+            }
+          }
+          throw boom;
+        }
+        return super.createObject();
+      }
+    };
+    try (var pool = new SimpleObjectPool<>(config(2)
+                                               .fairness(true)
+                                               .maxRetries(1)
+                                               .retryCreationDelay(Duration.ofMillis(15))
+                                               .build(), factory)) {
+      TestPoolObject held1 = pool.borrowObject();
+      try {
+        // Adaptively steer returnObject() onto B1's exact deadline boundary so we deterministically
+        // observe the expired failed-retry wake-up handoff (b1CreateCalls == 1 && b1Outcome == boom).
+        long    offsetMicros   = 0;
+        long    stepMicros     = 500;
+        int     lastDirection  = 0;
+        boolean hitFixedBranch = false;
+        for (int attempt = 0; attempt < 60 && !hitFixedBranch; attempt++) {
+          b1CreateCalls.set(0);
+          var b1Entered  = new CountDownLatch(1);
+          var b1Release  = new CountDownLatch(1);
+          var b1Deadline = new AtomicLong();
+          var b1Outcome  = new AtomicReference<Throwable>();
+          var held2      = new AtomicReference<TestPoolObject>();
+          var b2Got      = new AtomicReference<TestPoolObject>();
+          var b2Failure  = new AtomicReference<Throwable>();
+          b1CreateEntered.set(b1Entered);
+          b1CreateGate.set(b1Release);
+
+          Duration wait = Duration.ofMillis(60);
+          Thread b1 = Thread.ofVirtual().name("waiter-B1").start(() -> {
+            b1Deadline.set(System.nanoTime() + wait.toNanos());
+            try {
+              pool.borrowObject(wait);
+            } catch (Throwable t) {
+              b1Outcome.set(t);
+            }
+          });
+          Thread holder2 = null;
+          try {
+            assertThat(b1Entered.await(5, TimeUnit.SECONDS)).isTrue();
+
+            // Park holder2 while B1 holds slot 2, so B1's releaseSlot() hands the slot to holder2
+            // while B1 sleeps through retryCreationDelay and then parks with lastCreateFailure set.
+            holder2 = Thread.ofVirtual().name("holder-2").start(() -> held2.set(pool.borrowObject(FOREVER)));
+            awaitUntil("holder2 parked", AWAIT, () -> pool.waitingCount() == 1);
+          } finally {
+            b1Release.countDown();
+          }
+
+          awaitUntil("holder2 borrowed and B1 parked", AWAIT,
+                     () -> held2.get() != null && pool.waitingCount() == 1);
+          holder2.join(5000);
+          assertThat(holder2.isAlive()).as("holder2 finished").isFalse();
+
+          Thread b2 = Thread.ofVirtual().name("waiter-B2").start(() -> {
+            try {
+              b2Got.set(pool.borrowObject(FOREVER));
+            } catch (Throwable t) {
+              b2Failure.set(t);
+            }
+          });
+          awaitUntil("B2 parked behind B1", AWAIT, () -> pool.waitingCount() == 2);
+          assertThat(b1Outcome.get()).as("B1 still parked when B2 queues behind it").isNull();
+
+          long target = b1Deadline.get() + TimeUnit.MICROSECONDS.toNanos(offsetMicros);
+          long remaining;
+          while ((remaining = target - System.nanoTime()) > 0) {
+            LockSupport.parkNanos(remaining);
+          }
+          pool.returnObject(held2.get(), true);
+
+          b1.join(5000);
+          b2.join(5000);
+          assertThat(b1.isAlive()).as("B1 finished").isFalse();
+          assertThat(b2.isAlive()).as("B2 was not stranded").isFalse();
+          assertThat(b2Failure.get()).isNull();
+          assertThat(b2Got.get()).as("B2 obtained an object").isNotNull();
+          Throwable t = b1Outcome.get();
+          assertThat(t).as("B1 failed with its creation error or a timeout wrapping it").isNotNull();
+          if (t instanceof PoolTimeoutException) {
+            assertThat(t).hasCause(boom);
+            // Too late: B1 timed out before returnObject; step earlier.
+            if (lastDirection > 0) stepMicros = Math.max(25, stepMicros / 2);
+            lastDirection = -1;
+            offsetMicros -= stepMicros;
+          } else {
+            assertThat(t).isSameAs(boom);
+            if (b1CreateCalls.get() == 1) {
+              hitFixedBranch = true;
+            } else {
+              // Too early: B1 woke before deadline and ran a second createObject(); step later.
+              if (lastDirection < 0) stepMicros = Math.max(25, stepMicros / 2);
+              lastDirection = 1;
+              offsetMicros += stepMicros;
+            }
+          }
+
+          pool.returnObject(b2Got.get(), true);
+          assertThat(pool.waitingCount()).isZero();
+          assertThat(pool.currentPoolSize()).isEqualTo(1);
+        }
+        assertThat(hitFixedBranch)
+            .as("must observe expired failed-retry wake-up handoff (b1CreateCalls == 1 && b1Outcome == boom)")
+            .isTrue();
+      } finally {
+        pool.returnObject(held1);
+      }
+      assertThat(pool.idleObjectCount()).isEqualTo(1);
+      assertThat(pool.borrowedObjectsCount()).isZero();
     }
   }
 
