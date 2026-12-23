@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [3.0.1] - 2026-12-24
 
 ### Changed
 
@@ -10,6 +10,7 @@
 - `EvictionPolicy.OLDEST_FIRST` orders idle objects by their monotonic creation id
   (`PooledObject.id()`) rather than wall-clock `creationTime()`, so concurrent creations in the
   same millisecond or a wall-clock step cannot reorder oldest-first eviction.
+- Updated repository and SCM URLs to the `bonfirecraft` GitHub organization.
 
 ### Fixes
 
