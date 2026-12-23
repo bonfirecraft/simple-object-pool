@@ -118,9 +118,8 @@ public class SimpleObjectPool<T> implements AutoCloseable {
   private final LongAdder       totalWaitNanos = new LongAdder();
   private final LongAccumulator maxWaitNanos   = new LongAccumulator(Long::max, 0);
 
-  private volatile boolean               closed;
-  private final    AtomicBoolean         closeStarted = new AtomicBoolean();
-  private final    SchedulerRegistration schedulerRegistration;
+  private final AtomicBoolean         closed = new AtomicBoolean();
+  private final SchedulerRegistration schedulerRegistration;
 
   public SimpleObjectPool(SimpleObjectPoolConfig config, PooledObjectFactory<T> factory) {
     this(Objects.requireNonNull(config, "config").poolName(), config, factory);
@@ -226,7 +225,7 @@ public class SimpleObjectPool<T> implements AutoCloseable {
           registration.release(true);
           return;
         }
-        if (p.closed) {
+        if (p.closed.get()) {
           registration.release(false);
           return;
         }
@@ -323,7 +322,7 @@ public class SimpleObjectPool<T> implements AutoCloseable {
 
     try {
       while (true) {
-        if (closed) {
+        if (closed.get()) {
           throw new PoolClosedException("Pool " + name + " is closed");
         }
 
@@ -339,6 +338,9 @@ public class SimpleObjectPool<T> implements AutoCloseable {
         if (p == null) {
           if (lastCreateFailure != null && !infinite && deadline - System.nanoTime() <= 0) {
             // A creation already failed and the wait is over: report that failure, not a timeout.
+            if (total.get() < maxPoolSize) {
+              signalOne();
+            }
             throw lastCreateFailure;
           }
           if (retryPending) {
@@ -395,7 +397,7 @@ public class SimpleObjectPool<T> implements AutoCloseable {
 
         p.markBorrowed();
         borrowed.put(new IdentityKey(object), p);
-        if (closed) {
+        if (closed.get()) {
           // Lost the race with close(): behave as if we had returned it to a closed pool.
           if (borrowed.remove(new IdentityKey(object)) != null) {
             destroy(p, "pool closed during borrow");
@@ -464,7 +466,7 @@ public class SimpleObjectPool<T> implements AutoCloseable {
     long    start    = System.nanoTime();
     try {
       while (true) {
-        if (closed) {
+        if (closed.get()) {
           throw new PoolClosedException("Pool " + name + " closed while waiting for an object");
         }
         PooledObject<T> p = idle.pollFirst();
@@ -473,6 +475,9 @@ public class SimpleObjectPool<T> implements AutoCloseable {
           return p;
         }
         if (total.get() < maxPoolSize) {
+          if (lastCreateFailure != null && !infinite && deadline - System.nanoTime() <= 0) {
+            throw lastCreateFailure;
+          }
           consumed = true;
           return null;
         }
@@ -494,9 +499,9 @@ public class SimpleObjectPool<T> implements AutoCloseable {
         borrowWait.nanos += System.nanoTime() - start;
       }
       waiters.decrementAndGet();
-      if (!consumed) {
-        // Leaving on timeout, interrupt or close without taking anything: a signal meant for us
-        // must not be lost, so pass it to the next waiter.
+      if (!consumed && parked) {
+        // Leaving on timeout, interrupt, close or expired retry without taking anything: a signal
+        // meant for us must not be lost, so pass it to the next waiter.
         available.signal();
       }
       waitLock.unlock();
@@ -569,7 +574,7 @@ public class SimpleObjectPool<T> implements AutoCloseable {
       p.markBroken();
     }
 
-    if (closed) {
+    if (closed.get()) {
       destroy(p, "returned to a closed pool");
       return;
     }
@@ -598,7 +603,7 @@ public class SimpleObjectPool<T> implements AutoCloseable {
 
     p.markIdle();
     pushIdle(p);
-    if (closed) {
+    if (closed.get()) {
       // close() may have drained the deque before our push; make sure nothing is left behind.
       if (idle.remove(p)) {
         destroy(p, "returned to a closed pool");
@@ -854,7 +859,7 @@ public class SimpleObjectPool<T> implements AutoCloseable {
    * @return true if an object was created, false if the pool is full or closed
    */
   public boolean addObject() {
-    if (closed || !reserveSlot()) {
+    if (closed.get() || !reserveSlot()) {
       return false;
     }
     PooledObject<T> p       = null;
@@ -868,7 +873,7 @@ public class SimpleObjectPool<T> implements AutoCloseable {
       }
     }
     pushIdle(p);
-    if (closed) {
+    if (closed.get()) {
       if (idle.remove(p)) destroy(p, "pool closed during add");
       return false;
     }
@@ -882,7 +887,7 @@ public class SimpleObjectPool<T> implements AutoCloseable {
 
   private int ensureMinIdle(boolean rethrowCreationFailure) {
     int created = 0;
-    while (!closed && idle.size() < config.minPoolSize() && total.get() < maxPoolSize) {
+    while (!closed.get() && idle.size() < config.minPoolSize() && total.get() < maxPoolSize) {
       try {
         if (!addObject()) break;
         created++;
@@ -900,7 +905,7 @@ public class SimpleObjectPool<T> implements AutoCloseable {
   // ---------------------------------------------------------------------------------------------
 
   private void runOnVirtualThread(String task, AtomicBoolean busy, Runnable body) {
-    if (closed) return;
+    if (closed.get()) return;
     if (!busy.compareAndSet(false, true)) {
       log.debug("Pool {}: previous {} run still in progress, skipping this tick", name, task);
       return;
@@ -943,7 +948,7 @@ public class SimpleObjectPool<T> implements AutoCloseable {
    * Safe to call concurrently with borrows and returns.
    */
   public void evict() {
-    if (closed) return;
+    if (closed.get()) return;
     evictionRun(true);
     ensureMinIdle();
   }
@@ -963,7 +968,7 @@ public class SimpleObjectPool<T> implements AutoCloseable {
       int idleRemaining = candidates.size();
 
       for (PooledObject<T> p : candidates) {
-        if (closed) return;
+        if (closed.get()) return;
         long finished = clearsFinished.get();
         // Take exclusive ownership: once removed, no borrower can reach it.
         if (!idle.remove(p)) {
@@ -973,9 +978,11 @@ public class SimpleObjectPool<T> implements AutoCloseable {
         String reason = null;
         try {
           p.markTesting();
-          boolean validate = validationBudget > 0;
-          reason = evictionReason(p, idleRemaining > config.minPoolSize(), validate);
-          if (validate) validationBudget--;
+          reason = cheapEvictionReason(p, idleRemaining > config.minPoolSize());
+          if (reason == null && config.testWhileIdle() && validationBudget > 0) {
+            validationBudget--;
+            reason = idleValidationReason(p);
+          }
         } catch (Throwable t) {
           destroy(p, "eviction check threw");
           idleRemaining--;
@@ -983,8 +990,8 @@ public class SimpleObjectPool<T> implements AutoCloseable {
           log.error("Pool {}: eviction check of object {} threw, destroyed it", name, p.id(), t);
           continue;
         }
-        if (reason == null && (closed || clearsStarted.get() > finished)) {
-          reason = closed ? "pool closed during eviction run" : "idle queue cleared during idle test";
+        if (reason == null && (closed.get() || clearsStarted.get() > finished)) {
+          reason = closed.get() ? "pool closed during eviction run" : "idle queue cleared during idle test";
         }
         if (reason != null) {
           idleRemaining--;
@@ -997,8 +1004,8 @@ public class SimpleObjectPool<T> implements AutoCloseable {
           } else {
             idle.addFirst(p);
           }
-          if ((closed || clearsStarted.get() > finished) && idle.remove(p)) {
-            destroy(p, closed ? "pool closed during eviction run" : "idle queue cleared during idle test");
+          if ((closed.get() || clearsStarted.get() > finished) && idle.remove(p)) {
+            destroy(p, closed.get() ? "pool closed during eviction run" : "idle queue cleared during idle test");
           } else {
             signalOne(); // a borrower may have parked while we held the only idle object
           }
@@ -1010,30 +1017,40 @@ public class SimpleObjectPool<T> implements AutoCloseable {
   }
 
   /**
-   * @return why the object should be evicted, or null to keep it. May throw whatever the factory
-   * throws; the caller destroys the object in that case.
+   * Cheap eviction checks that do not count against {@code numValidationsPerEvictionRun}.
+   *
+   * @return why the object should be evicted, or null to keep checking
    */
-  private String evictionReason(PooledObject<T> p, boolean aboveMinIdle, boolean validate) {
-    T object = p.object();
-    if (factory.shouldEvict(object, p)) {
+  private String cheapEvictionReason(PooledObject<T> p, boolean aboveMinIdle) {
+    if (factory.shouldEvict(p.object(), p)) {
       return "factory requested eviction";
     }
     if (aboveMinIdle && p.idleNanos() >= evictionTimeoutNanos) {
       return "idle for " + p.idleTime() + " ms";
     }
-    if (!validate || !config.testWhileIdle()) {
-      return null;
-    }
+    return null;
+  }
+
+  /**
+   * Activates and validates an idle object, passivating it again only if it passes. May throw
+   * whatever the factory throws; the caller destroys the object in that case.
+   *
+   * @return why the object should be evicted, or null to keep it
+   */
+  private String idleValidationReason(PooledObject<T> p) {
+    T object = p.object();
     factory.activateObject(object);
-    boolean valid = factory.isObjectValid(object);
+    if (!factory.isObjectValid(object)) {
+      return "failed idle validation";
+    }
     factory.passivateObject(object);
-    return valid ? null : "failed idle validation";
+    return null;
   }
 
   /** Orders candidates so that the ones the policy prefers to validate come first. Counters are snapshotted so concurrent borrows cannot break the sort. */
   private List<PooledObject<T>> orderByPolicy(List<PooledObject<T>> snapshot) {
     switch (config.evictionPolicy()) {
-      case OLDEST_FIRST -> snapshot.sort(Comparator.comparingLong(PooledObject::creationTime));
+      case OLDEST_FIRST -> snapshot.sort(Comparator.comparingLong(PooledObject::id));
       case LEAST_USED, MOST_USED -> {
         record Ranked<T>(PooledObject<T> p, long borrows) {}
         List<Ranked<T>> ranked = new ArrayList<>(snapshot.size());
@@ -1136,8 +1153,7 @@ public class SimpleObjectPool<T> implements AutoCloseable {
    */
   @Override
   public void close() {
-    if (!closeStarted.compareAndSet(false, true)) return;
-    closed = true;
+    if (!closed.compareAndSet(false, true)) return;
     log.info("Pool {}: closing (total={}, idle={}, borrowed={})", name, total.get(), idle.size(), borrowed.size());
     if (schedulerRegistration != null) schedulerRegistration.release(false);
     signalAll();
@@ -1168,7 +1184,7 @@ public class SimpleObjectPool<T> implements AutoCloseable {
 
   /** @return true once {@link #close()} or {@link #forceClose()} has been called */
   public boolean isClosed() {
-    return closed;
+    return closed.get();
   }
 
   // ---------------------------------------------------------------------------------------------

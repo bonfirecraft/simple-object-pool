@@ -46,7 +46,7 @@ public interface PooledObjectFactory<T> {
   }
 
   /**
-   * Resets an object that is being returned to the idle queue, and after each validation
+   * Resets an object that is being returned to the idle queue, and after each passing validation
    * during an idle test. An exception marks the object invalid and it is destroyed.
    *
    * @param obj the object to passivate
